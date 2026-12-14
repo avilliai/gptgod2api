@@ -27,6 +27,7 @@ class AccountPatch(BaseModel):
     max_concurrency: int | None = Field(default=None, ge=1, le=32)
     proxy: str | None = Field(default=None, max_length=512)
     auto_checkin: bool | None = None
+    refresh_token: str | None = Field(default=None, max_length=4096)
 
 
 class ConfigPatch(BaseModel):

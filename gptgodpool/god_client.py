@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import hashlib
+import json
 import os
 import time
 from typing import Any
@@ -17,6 +19,8 @@ from .models import DAILY_CHECKIN_EXPECTED_CREDITS
 GPTGOD_API_BASE = os.getenv("GPTGOD_API_BASE", "https://gptgod.online/api").rstrip("/")
 GPTGOD_SITE_ORIGIN = os.getenv("GPTGOD_SITE_ORIGIN", "https://gptgod.online").rstrip("/")
 GPTGOD_OPENAI_BASE = os.getenv("GPTGOD_OPENAI_BASE", "https://api.gptgod.online/v1").rstrip("/")
+GPTGOD_APP_VERSION = os.getenv("GPTGOD_APP_VERSION", "1.7.0")
+GPTGOD_INSTALL_TS = int(time.time() * 1000) - 86400 * 30 * 1000
 
 
 def hash_gptgod_password(password: str) -> str:
@@ -514,6 +518,47 @@ class GodAccountClient:
             self._device_token_expires_at = time.monotonic() + max(60.0, expires_in - 300.0)
         return token, rotated_rt
 
+    async def risk_native_session(self, device_token: str = "") -> dict[str, Any]:
+        """Fetch per-session risk parameters (sid/field/key/perm) from GET /user/risk/native-session."""
+        headers = {"Authorization": f"Bearer {device_token}"} if device_token else {}
+        data = await self._call("/user/risk/native-session", method="GET", headers=headers)
+        return data if isinstance(data, dict) else {}
+
+    def _risk_slots(self) -> list[Any]:
+        """Build the 33-slot browser/device fingerprint array expected by the risk engine."""
+        now_ms = int(time.time() * 1000)
+        return [
+            "", "", "1080x2400", -480, "zh-CN", "android",
+            8, 0, 1, "", "", 0, 0, 1, 1, 0, 1,
+            0, 0, 0, 0, 0, 0, 0, 0, 0,
+            "app", self.device_id or "", "Android 15",
+            0, GPTGOD_INSTALL_TS, GPTGOD_APP_VERSION, now_ms,
+        ]
+
+    @staticmethod
+    def encode_risk_payload(session: dict[str, Any], slots: list[Any]) -> str:
+        """perm-reorder slots -> JSON -> XOR with 16-byte key (i & 15) -> base64."""
+        key = list(session.get("key") or [])
+        perm = list(session.get("perm") or [])
+        if len(key) < 16 or len(perm) != 33:
+            raise GodApiError("风控会话参数不完整（key/perm）", http_status=502)
+        if len(slots) != 33:
+            raise GodApiError(f"风控载荷槽位应为 33，实际 {len(slots)}", http_status=502)
+        ordered = [slots[i] for i in perm]
+        raw = json.dumps(ordered, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        buf = bytearray(raw)
+        for i in range(len(buf)):
+            buf[i] ^= key[i & 15]
+        return base64.b64encode(bytes(buf)).decode("ascii")
+
+    async def build_risk_body(self, device_token: str = "") -> dict[str, Any]:
+        """Return the {_k: sid, <field>: encoded} body required by /user/checkin (empty when disabled)."""
+        session = await self.risk_native_session(device_token)
+        if not session.get("enabled") or not session.get("sid") or not session.get("field"):
+            return {}
+        encoded = self.encode_risk_payload(session, self._risk_slots())
+        return {"_k": session["sid"], session["field"]: encoded}
+
     async def daily_checkin(self, refresh_token: str) -> dict[str, Any]:
         """Execute daily God Agent check-in (POST /user/checkin) and measure real balance delta."""
         rotated_rt = await self._ensure_authenticated(refresh_token)
@@ -527,16 +572,19 @@ class GodAccountClient:
         with contextlib.suppress(GodApiError):
             device_token, rotated_rt = await self.issue_device_token(rotated_rt)
         headers = {"Authorization": f"Bearer {device_token}"} if device_token else {}
+        risk_body: dict[str, Any] = {}
+        with contextlib.suppress(Exception):
+            risk_body = await self.build_risk_body(device_token)
         already_checked_in = False
         reported_earned = 0
         message = "签到成功"
         try:
-            res = await self._call("/user/checkin", method="POST", json_body={}, headers=headers)
+            res = await self._call("/user/checkin", method="POST", json_body=risk_body, headers=headers)
             if isinstance(res, dict) and isinstance(res.get("credits"), (int, float)) and res["credits"] > 0:
                 reported_earned = int(res["credits"])
         except GodApiError as exc:
             lower = str(exc).lower()
-            if exc.code == -11 or "已签到" in str(exc) or "already" in lower or "重复" in str(exc):
+            if exc.code == -11 or any(k in str(exc) for k in ("已签到", "已经签到", "重复签到")) or "already" in lower or "重复" in str(exc):
                 already_checked_in = True
                 message = str(exc) or "今日已签到"
             else:
@@ -558,6 +606,7 @@ class GodAccountClient:
             "already_checked_in": already_checked_in,
             "credits_earned": earned,
             "message": message,
+            "risk_session": bool(risk_body),
             "credits": after_credits,
             "uid": info["uid"],
             "email": info["email"],

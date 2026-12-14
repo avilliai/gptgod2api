@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import json
 
 import httpx
@@ -21,6 +22,9 @@ class MockGodState:
         self.chat_calls: list[tuple[str, str, dict]] = []
         self.tool_attempts: dict[str, int] = {}
         self.fail_keys: dict[str, int] = {}
+        self.risk_sessions: list[str] = []
+        self.risk_disabled = False
+        self.checkin_bodies: list[dict] = []
 
     def make_god_transport(self, account_id: str) -> httpx.MockTransport:
         def handler(request: httpx.Request) -> httpx.Response:
@@ -53,8 +57,30 @@ class MockGodState:
                 return httpx.Response(
                     200, json={"code": 0, "msg": "ok", "data": {"token": f"DEV_TOK_{body['device_id'][:8]}", "expires_in": 3600}}
                 )
+            if path.endswith("/user/risk/native-session"):
+                if self.risk_disabled:
+                    return httpx.Response(404, json={"code": -1, "msg": "not found"})
+                assert request.method == "GET", "risk session must be fetched with GET"
+                assert request.headers.get("authorization", "").startswith("Bearer DEV_TOK_")
+                self.risk_sessions.append(account_id)
+                return httpx.Response(
+                    200,
+                    json={
+                        "code": 0,
+                        "msg": "ok",
+                        "data": {
+                            "enabled": True,
+                            "sid": f"SID_{account_id[:6]}",
+                            "field": "_aq",
+                            "key": list(range(16)),
+                            "perm": list(range(32, -1, -1)),
+                            "slots": 33,
+                        },
+                    },
+                )
             if path.endswith("/user/checkin"):
                 assert request.headers.get("authorization", "").startswith("Bearer DEV_TOK_")
+                self.checkin_bodies.append(json.loads(request.content.decode("utf-8")))
                 if account_id in self.checked_in:
                     return httpx.Response(200, json={"code": -11, "msg": "今日已签到"})
                 self.checked_in.add(account_id)
@@ -230,6 +256,64 @@ def test_oauth_qr_login_daily_checkin_balance_and_apikey_discovery(gateway):
     assert regen.status_code == 200
     assert regen.json()["device_id"] != a1["device_id"]
     assert regen.json()["device_id"] != a2["device_id"]
+
+
+def test_risk_payload_encoding_matches_client_protocol():
+    """33-slot payload: perm reorder -> compact JSON -> XOR key[i & 15] -> base64."""
+    from gptgodpool.god_client import GodAccountClient
+
+    slots = [f"v{i}" for i in range(33)]
+    session = {"key": list(range(16)), "perm": list(range(32, -1, -1))}
+    encoded = GodAccountClient.encode_risk_payload(session, slots)
+
+    raw = base64.b64decode(encoded)
+    expected = json.dumps([slots[i] for i in session["perm"]], separators=(",", ":"), ensure_ascii=False).encode()
+    unmasked = bytes(b ^ session["key"][i & 15] for i, b in enumerate(raw))
+    assert unmasked == expected
+    # 槽位/perm 不合法时必须抛错，不能静默发出畸形载荷
+    with pytest.raises(Exception):
+        GodAccountClient.encode_risk_payload({"key": [1, 2], "perm": []}, slots)
+    with pytest.raises(Exception):
+        GodAccountClient.encode_risk_payload(session, slots[:32])
+
+
+def test_checkin_sends_risk_payload_and_tolerates_missing_session(gateway):
+    """签到必须带上 {_k, <field>}；风控接口不可用时降级为裸提交而不是整体失败。"""
+    client, _app, admin, _key, mock = gateway
+    a1 = client.post("/api/accounts", headers=admin, json={"name": "号1"}).json()
+
+    # 走 OAuth 登录拿到 refresh_token
+    client.post(f"/api/accounts/{a1['id']}/login", headers=admin)
+    import time
+
+    for _ in range(20):
+        st = client.get(f"/api/accounts/{a1['id']}/login/status", headers=admin).json()
+        if st["phase"] == "succeeded":
+            break
+        time.sleep(0.2)
+    assert st["phase"] == "succeeded"
+
+    ck = client.post(f"/api/accounts/{a1['id']}/checkin", headers=admin)
+    assert ck.status_code == 200
+    assert ck.json()["result"]["risk_session"] is True
+    body = mock.checkin_bodies[-1]
+    assert body.get("_k") == "SID_" + a1["id"][:6]
+    assert "_aq" in body and isinstance(body["_aq"], str) and body["_aq"]
+    assert mock.risk_sessions, "risk session endpoint should be called before checkin"
+
+    # 风控接口 404 时：仍提交空 body，签到本身不受影响
+    a2 = client.post("/api/accounts", headers=admin, json={"name": "号2"}).json()
+    client.post(f"/api/accounts/{a2['id']}/login", headers=admin)
+    for _ in range(20):
+        st2 = client.get(f"/api/accounts/{a2['id']}/login/status", headers=admin).json()
+        if st2["phase"] == "succeeded":
+            break
+        time.sleep(0.2)
+    mock.risk_disabled = True
+    ck2 = client.post(f"/api/accounts/{a2['id']}/checkin", headers=admin)
+    assert ck2.status_code == 200
+    assert ck2.json()["result"]["risk_session"] is False
+    assert mock.checkin_bodies[-1] == {}
 
 
 def test_load_balancing_failover_and_prompt_function_calling(gateway):

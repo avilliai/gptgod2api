@@ -32,6 +32,7 @@
           <div class="heading-actions">
             <button class="button subtle" id="refresh"><span id="refresh-icon">↻</span> 刷新</button>
             <button class="button subtle" id="checkin-all">一键签到</button>
+            <button class="button subtle" id="agent-chat-all" title="为所有已 OAuth 授权但尚未发起过 God Agent 对话的账号一次性调用 llama-3.1-8b">补发 Agent 首聊</button>
             <button class="button subtle" id="refresh-balances">刷新积分</button>
             <button class="button subtle" id="open-proxy-pool">代理池</button>
             <button class="button subtle" id="open-onboard">邮箱池 / 自动 OAuth</button>
@@ -44,7 +45,7 @@
         <section data-section="overview" aria-label="运行总览">
           <div class="metrics">
             <article class="metric"><div class="metric-label">可用 API 账号 <span>↗</span></div><div class="metric-number"><span id="stat-ready">0</span><small>/ <span id="stat-total">0</span></small></div><div class="metric-foot"><i class="status-dot green"></i><span id="stat-account-note">尚未添加账号</span></div></article>
-            <article class="metric"><div class="metric-label">号池总积分 / 今日已签 <span>↗</span></div><div class="metric-number"><span id="stat-credits">0</span><small>/ <span id="stat-checked">0</span></small></div><div class="metric-foot"><button class="text-button" id="toggle-auto-checkin" style="padding:0;font-size:10px;color:var(--orange)">自动签到: 开启</button> · <span id="stat-default-model">默认 gemini-3.8-flash</span></div></article>
+            <article class="metric"><div class="metric-label">号池总积分 / 今日已签 <span>↗</span></div><div class="metric-number"><span id="stat-credits">0</span><small>/ <span id="stat-checked">0</span></small></div><div class="metric-foot"><button class="text-button" id="toggle-auto-checkin" style="padding:0;font-size:10px;color:var(--orange)">自动签到: 开启</button> · <button class="text-button" id="toggle-auto-agent-chat" style="padding:0;font-size:10px;color:var(--orange)">自动首聊: 开启</button> · <span id="stat-default-model">默认 gemini-3.8-flash</span></div></article>
             <article class="metric"><div class="metric-label">近 24 小时请求 <span>↗</span></div><div class="metric-number" id="stat-requests">0</div><div class="metric-foot" id="stat-success-note">等待第一条请求</div></article>
             <article class="metric"><div class="metric-label">平均响应耗时 <span>↗</span></div><div class="metric-number"><span id="stat-latency">—</span><small>s</small></div><div class="metric-foot">成功请求的完整响应时间</div></article>
           </div>
@@ -81,7 +82,7 @@
             <div style="display:flex;align-items:center;gap:12px"><button class="button compact" id="batch-concurrency">批量改并发</button><button class="button compact" id="batch-proxy">批量配代理</button><div class="filter-info" id="account-summary">0 个账号</div></div>
           </div>
           <div id="all-accounts"></div>
-          <div class="notice">每个账号自动绑定唯一设备码（UUID v4 / SHA-256）。「OAuth 登录」用于每日自动签到与积分余额查询；「填 Key」用于填写 GPT-GOD 网页端官方 API Key 参与多号负载均衡。</div>
+          <div class="notice">每个账号自动绑定唯一设备码（UUID v4 / SHA-256）。「OAuth 登录」用于每日自动签到与积分余额查询；「Agent首聊」用于一次性模拟 God Agent 客户端调用 <code>llama-3.1-8b</code>（完成后可手动领取免费积分）；「填 Key」用于填写 GPT-GOD 网页端官方 API Key 参与多号负载均衡。</div>
         </section>
 
         <section data-section="connect" hidden aria-label="API 与多 Key">

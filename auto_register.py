@@ -72,6 +72,7 @@ async def onboard_single_account(
     create_apikey: bool = True,
     force_create_apikey: bool = False,
     auto_checkin: bool = False,
+    auto_agent_chat: bool = True,
     transport=None,
 ) -> dict[str, Any]:
     """Run Password Login -> Auto OAuth -> Create Official API Key -> Optional Check-in -> Persist."""
@@ -145,6 +146,27 @@ async def onboard_single_account(
                 ck_patch["refresh_token"] = checkin_result["rotated_refresh_token"]
             updated = store.patch_account(account_id, ck_patch) or updated
 
+        agent_chat_result: dict[str, Any] | None = None
+        if auto_agent_chat and not updated.get("agent_chat_done"):
+            try:
+                rt = store.account_refresh_token(account_id)
+                agent_chat_result = await client.agent_chat_once(rt, model=store.agent_chat_model())
+                ac_patch: dict[str, Any] = {
+                    "agent_chat_done": True,
+                    "agent_chat_at": time.time(),
+                    "agent_chat_model": agent_chat_result["model"],
+                    "agent_chat_msg": agent_chat_result.get("message") or "已完成 God Agent 首聊",
+                }
+                if agent_chat_result.get("credits") is not None:
+                    ac_patch["credits"] = agent_chat_result["credits"]
+                    ac_patch["credits_updated_at"] = time.time()
+                if agent_chat_result.get("rotated_refresh_token"):
+                    ac_patch["refresh_token"] = agent_chat_result["rotated_refresh_token"]
+                updated = store.patch_account(account_id, ac_patch) or updated
+            except GodApiError as exc:
+                store.patch_account(account_id, {"agent_chat_msg": str(exc)[:200]})
+                agent_chat_result = {"ok": False, "error": str(exc)}
+
         persisted = store.account(account_id)
         if not persisted or not persisted["oauth_authorized"] or (create_apikey and not persisted["has_api_key"]):
             raise RuntimeError("Account persistence verification failed")
@@ -154,6 +176,7 @@ async def onboard_single_account(
             "api_key_created": api_key_created,
             "api_key_preview": persisted["api_key_preview"],
             "checkin": checkin_result,
+            "agent_chat": agent_chat_result,
         }
     except Exception:
         if created_account:

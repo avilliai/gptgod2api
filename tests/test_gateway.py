@@ -25,6 +25,11 @@ class MockGodState:
         self.risk_sessions: list[str] = []
         self.risk_disabled = False
         self.checkin_bodies: list[dict] = []
+        self.device_token_requests: list[tuple[str, dict]] = []
+        self.agent_chat_calls: list[tuple[str, dict[str, str], dict]] = []
+        self.charge_agent_chat = False
+        self.fail_agent_chat_once: set[str] = set()
+        self.fail_agent_chat_accounts: set[str] = set()
 
     def make_god_transport(self, account_id: str) -> httpx.MockTransport:
         def handler(request: httpx.Request) -> httpx.Response:
@@ -54,8 +59,17 @@ class MockGodState:
             if path.endswith("/user/device/token"):
                 body = json.loads(request.content.decode("utf-8"))
                 assert body.get("device_id")
+                self.device_token_requests.append((account_id, body))
                 return httpx.Response(
-                    200, json={"code": 0, "msg": "ok", "data": {"token": f"DEV_TOK_{body['device_id'][:8]}", "expires_in": 3600}}
+                    200,
+                    json={
+                        "code": 0,
+                        "msg": "ok",
+                        "data": {
+                            "token": f"DEV_TOK_{body.get('group_code') or 'none'}_{body['device_id'][:8]}",
+                            "expires_in": 3600,
+                        },
+                    },
                 )
             if path.endswith("/user/risk/native-session"):
                 if self.risk_disabled:
@@ -126,6 +140,26 @@ class MockGodState:
                                 },
                             }
                         ],
+                    },
+                )
+            if path.endswith("/v1/chat/completions"):
+                auth = request.headers.get("authorization", "")
+                assert auth.startswith("Bearer DEV_TOK_")
+                if account_id in self.fail_agent_chat_once:
+                    self.fail_agent_chat_once.discard(account_id)
+                    return httpx.Response(401, json={"error": {"message": "device token expired"}})
+                if account_id in self.fail_agent_chat_accounts:
+                    return httpx.Response(502, json={"error": {"message": "agent chat upstream down"}})
+                body = json.loads(request.content.decode("utf-8"))
+                self.agent_chat_calls.append((account_id, dict(request.headers), body))
+                if self.charge_agent_chat:
+                    self.credits[account_id] = self.credits.get(account_id, 1000.0) - 10.0
+                return httpx.Response(
+                    200,
+                    json={
+                        "id": "chatcmpl-agent-once",
+                        "object": "chat.completion",
+                        "choices": [{"index": 0, "message": {"role": "assistant", "content": "Hi!"}}],
                     },
                 )
             if path.endswith("/v1/models"):
@@ -481,3 +515,209 @@ def test_full_bundled_catalog_and_public_refresh(gateway):
     by_id = {m["id"]: m for m in ref.json()["models"]}
     assert by_id["gemini-3.8-flash"]["price_label"] == "185 积分/次"
     assert by_id["gpt-4.1-mini"]["price_label"] == "120 积分/次"
+
+
+def test_agent_chat_auto_on_oauth_backfill_idempotency_and_export_import(gateway):
+    import time
+
+    client, _app, admin, _key, mock = gateway
+    mock.charge_agent_chat = True
+
+    # 1. Newly OAuth-authorized account automatically runs one-time God Agent chat with llama-3.1-8b
+    a1 = client.post("/api/accounts", headers=admin, json={"name": "新授权号"}).json()
+    assert a1["agent_chat_done"] is False
+    client.post(f"/api/accounts/{a1['id']}/login", headers=admin)
+    for _ in range(20):
+        st = client.get(f"/api/accounts/{a1['id']}/login/status", headers=admin).json()
+        if st["phase"] == "succeeded":
+            break
+        time.sleep(0.2)
+    assert st["phase"] == "succeeded"
+    assert st["account"]["agent_chat_done"] is True
+    assert st["account"]["agent_chat_model"] == "llama-3.1-8b"
+    assert st["account"]["credits"] == 990.0
+
+    # Verify exact God Agent desktop client protocol (deviceToken-u-tSzh_r.js)
+    dev_reqs = [req for aid, req in mock.device_token_requests if aid == a1["id"]]
+    assert dev_reqs and dev_reqs[-1]["group_code"] == "default"
+    assert dev_reqs[-1]["platform"] == "windows"
+    assert dev_reqs[-1]["device_id"] == a1["device_id"]
+
+    assert len(mock.agent_chat_calls) == 1
+    call_aid, call_headers, call_body = mock.agent_chat_calls[0]
+    assert call_aid == a1["id"]
+    assert call_headers.get("authorization", "").startswith("Bearer DEV_TOK_default_")
+    assert call_headers.get("x-include-credits") == "1"
+    assert call_headers.get("user-agent", "").startswith("GodAgent/")
+    assert call_body["model"] == "llama-3.1-8b"
+    assert call_body["stream"] is False
+    assert call_body["messages"] == [{"role": "user", "content": "hi"}]
+
+    # 2. Idempotency: calling single endpoint again skips unless force=True
+    dup = client.post(f"/api/accounts/{a1['id']}/agent-chat", headers=admin)
+    assert dup.status_code == 200
+    assert dup.json()["skipped"] is True
+    assert len(mock.agent_chat_calls) == 1
+
+    forced = client.post(f"/api/accounts/{a1['id']}/agent-chat", headers=admin, json={"force": True})
+    assert forced.status_code == 200
+    assert forced.json()["skipped"] is False
+    assert forced.json()["account"]["credits"] == 980.0
+    assert len(mock.agent_chat_calls) == 2
+
+    # 3. Backfill already-authorized accounts (imported with refresh_token)
+    imp = client.post(
+        "/api/accounts/import",
+        headers=admin,
+        json={
+            "accounts": [
+                {"name": "历史已授权未首聊", "refresh_token": "RT_OLD_1", "agent_chat_done": False},
+                {"name": "历史已首聊", "refresh_token": "RT_OLD_2", "agent_chat_done": True, "agent_chat_model": "llama-3.1-8b"},
+                {"name": "仅APIKey未OAuth", "api_key": "sk-only-key"},
+            ]
+        },
+    )
+    assert imp.status_code == 200 and imp.json()["imported"] == 3
+    a_old_pending, _a_old_done, _a_no_oauth = imp.json()["account_ids"]
+
+    batch = client.post("/api/accounts/agent-chat", headers=admin)
+    assert batch.status_code == 200
+    bdata = batch.json()
+    assert bdata["completed"] == 1
+    assert bdata["skipped"] == 2
+    assert bdata["errors"] == []
+    assert bdata["results"][0]["id"] == a_old_pending
+    assert bdata["results"][0]["model"] == "llama-3.1-8b"
+
+    # Re-running batch backfill now skips all 3 OAuth accounts
+    batch2 = client.post("/api/accounts/agent-chat", headers=admin)
+    assert batch2.status_code == 200
+    assert batch2.json()["completed"] == 0 and batch2.json()["skipped"] == 3
+
+    # Export preserves agent_chat_done & model; logs captured agentchat entries
+    exported = client.get("/api/accounts/export", headers=admin).json()["accounts"]
+    exp_by_name = {a["name"]: a for a in exported}
+    assert exp_by_name["历史已授权未首聊"]["agent_chat_done"] is True
+    assert exp_by_name["历史已授权未首聊"]["agent_chat_model"] == "llama-3.1-8b"
+    assert exp_by_name["历史已首聊"]["agent_chat_done"] is True
+    assert exp_by_name["仅APIKey未OAuth"]["agent_chat_done"] is False
+
+    logs = client.get("/api/logs", headers=admin).json()["requests"]
+    agent_logs = [r for r in logs if r["id"].startswith("agentchat-")]
+    assert len(agent_logs) == 3
+    assert all(r["model"] == "llama-3.1-8b" and r["status"] == 200 for r in agent_logs)
+
+
+def test_agent_chat_401_device_token_retry_and_nonfatal_oauth_failure(gateway):
+    import time
+
+    client, _app, admin, _key, mock = gateway
+
+    # 1. HTTP 401 on first chat refreshes device_token (force=True) and succeeds
+    b1 = client.post("/api/accounts", headers=admin, json={"name": "重试号"}).json()
+    mock.fail_agent_chat_once.add(b1["id"])
+    client.post(f"/api/accounts/{b1['id']}/login", headers=admin)
+    for _ in range(20):
+        st = client.get(f"/api/accounts/{b1['id']}/login/status", headers=admin).json()
+        if st["phase"] == "succeeded":
+            break
+        time.sleep(0.2)
+    assert st["phase"] == "succeeded"
+    assert st["account"]["agent_chat_done"] is True
+    b1_dev_reqs = [req for aid, req in mock.device_token_requests if aid == b1["id"]]
+    assert len(b1_dev_reqs) >= 2
+
+    # 2. Upstream failure during OAuth does NOT fail OAuth; leaves account pending for backfill
+    b2 = client.post("/api/accounts", headers=admin, json={"name": "降级号"}).json()
+    mock.fail_agent_chat_accounts.add(b2["id"])
+    client.post(f"/api/accounts/{b2['id']}/login", headers=admin)
+    for _ in range(20):
+        st2 = client.get(f"/api/accounts/{b2['id']}/login/status", headers=admin).json()
+        if st2["phase"] == "succeeded":
+            break
+        time.sleep(0.2)
+    assert st2["phase"] == "succeeded"
+    assert st2["account"]["oauth_authorized"] is True
+    assert st2["account"]["agent_chat_done"] is False
+    assert "agent chat upstream down" in st2["account"]["agent_chat_msg"]
+
+    # Once upstream recovers, batch backfill completes b2
+    mock.fail_agent_chat_accounts.discard(b2["id"])
+    backfill = client.post("/api/accounts/agent-chat", headers=admin)
+    assert backfill.status_code == 200
+    assert backfill.json()["completed"] == 1
+    assert backfill.json()["results"][0]["id"] == b2["id"]
+
+    # 3. Disabling auto_agent_chat_enabled via PATCH /api/config suppresses auto-run on OAuth
+    cfg = client.patch("/api/config", headers=admin, json={"auto_agent_chat_enabled": False})
+    assert cfg.status_code == 200 and cfg.json()["auto_agent_chat_enabled"] is False
+    b3 = client.post("/api/accounts", headers=admin, json={"name": "关闭自动首聊号"}).json()
+    client.post(f"/api/accounts/{b3['id']}/login", headers=admin)
+    for _ in range(20):
+        st3 = client.get(f"/api/accounts/{b3['id']}/login/status", headers=admin).json()
+        if st3["phase"] == "succeeded":
+            break
+        time.sleep(0.2)
+    assert st3["phase"] == "succeeded"
+    assert st3["account"]["agent_chat_done"] is False
+
+
+def test_store_migrates_legacy_db_with_agent_chat_columns(tmp_path):
+    import sqlite3
+
+    db_path = tmp_path / "gptgodpool.db"
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        """
+        CREATE TABLE accounts (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            uid TEXT NOT NULL DEFAULT '',
+            email TEXT NOT NULL DEFAULT '',
+            api_key_enc BLOB,
+            api_key_preview TEXT NOT NULL DEFAULT '',
+            refresh_token_enc BLOB,
+            oauth_authorized INTEGER NOT NULL DEFAULT 0,
+            proxy TEXT NOT NULL DEFAULT '',
+            enabled INTEGER NOT NULL DEFAULT 1,
+            auto_checkin INTEGER NOT NULL DEFAULT 1,
+            weight INTEGER NOT NULL DEFAULT 1,
+            max_concurrency INTEGER NOT NULL DEFAULT 2,
+            state TEXT NOT NULL DEFAULT 'unconfigured',
+            cooldown_until REAL NOT NULL DEFAULT 0,
+            successes INTEGER NOT NULL DEFAULT 0,
+            failures INTEGER NOT NULL DEFAULT 0,
+            last_error TEXT NOT NULL DEFAULT '',
+            last_used REAL NOT NULL DEFAULT 0,
+            created_at REAL NOT NULL,
+            device_id TEXT NOT NULL DEFAULT '',
+            device_hash TEXT NOT NULL DEFAULT '',
+            device_name TEXT NOT NULL DEFAULT '',
+            credits REAL,
+            credits_updated_at REAL NOT NULL DEFAULT 0,
+            last_checkin_date TEXT NOT NULL DEFAULT '',
+            last_checkin_credits INTEGER NOT NULL DEFAULT 0,
+            last_checkin_at REAL NOT NULL DEFAULT 0,
+            last_checkin_msg TEXT NOT NULL DEFAULT ''
+        )
+        """
+    )
+    conn.execute(
+        "INSERT INTO accounts(id, name, oauth_authorized, created_at) VALUES (?, ?, 1, 1.0)",
+        ("legacy-1", "旧库已授权号"),
+    )
+    conn.commit()
+    conn.close()
+
+    store = Store(tmp_path)
+    try:
+        acct = store.account("legacy-1")
+        assert acct is not None
+        assert acct["oauth_authorized"] is True
+        assert acct["agent_chat_done"] is False
+        assert acct["agent_chat_model"] == ""
+        updated = store.patch_account("legacy-1", {"agent_chat_done": True, "agent_chat_model": "llama-3.1-8b"})
+        assert updated is not None and updated["agent_chat_done"] is True
+        assert updated["agent_chat_model"] == "llama-3.1-8b"
+    finally:
+        store.close()

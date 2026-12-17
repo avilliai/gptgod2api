@@ -10,6 +10,8 @@ const state = {
   code: 'python',
   refreshing: false,
   autoCheckinEnabled: true,
+  autoAgentChatEnabled: true,
+  agentChatModel: 'llama-3.1-8b',
   loginAccountId: null,
   loginPollTimer: null,
   editApiKeyAccountId: null,
@@ -122,7 +124,7 @@ function accountTable(accounts, summary = false) {
     cooldown: '冷却中',
     disabled: '已停用',
   };
-  return `<div class="table-wrap"><table><thead><tr><th>账号 / 设备码</th><th>状态 / Key</th><th>积分余额</th><th>每日签到</th><th>并发 / 成功</th><th>操作</th></tr></thead><tbody>${accounts.slice(0, summary ? 5 : 300).map((a) => {
+  return `<div class="table-wrap"><table><thead><tr><th>账号 / 设备码</th><th>状态 / Key</th><th>积分余额</th><th>签到 / Agent 首聊</th><th>并发 / 成功</th><th>操作</th></tr></thead><tbody>${accounts.slice(0, summary ? 5 : 300).map((a) => {
     const status = a.enabled ? a.state : 'disabled';
     const parts = [];
     if (a.email) parts.push(a.email);
@@ -143,16 +145,25 @@ function accountTable(accounts, summary = false) {
     const checkinEarned = Number(a.last_checkin_credits || 0);
     const checkinMain = a.checked_in_today ? (checkinEarned > 0 ? `今日已签 (+${checkinEarned})` : '今日已签 (+0)') : (a.oauth_authorized ? '今日待签' : '未 OAuth');
     const checkinSub = a.last_checkin_date ? `上次 ${a.last_checkin_date}` : (a.last_checkin_msg || '点击 OAuth 登录后自动签');
+    const agentChatDone = Boolean(a.agent_chat_done);
+    const agentChatModel = a.agent_chat_model || state.agentChatModel || 'llama-3.1-8b';
+    const agentChatLabel = agentChatDone
+      ? `首聊已完成 (${agentChatModel})`
+      : (a.oauth_authorized ? '首聊待补发' : '');
+    const agentChatTitle = agentChatDone
+      ? `已完成 God Agent 首聊 (${agentChatModel})${a.agent_chat_at ? '\n时间: ' + new Date(a.agent_chat_at * 1000).toLocaleString('zh-CN') : ''}${a.agent_chat_msg ? '\n状态: ' + a.agent_chat_msg : ''}`
+      : (a.agent_chat_msg ? `上次失败: ${a.agent_chat_msg}` : `模拟 God Agent 客户端一次性调用 ${agentChatModel}（10 积分/次）`);
     const creditsSub = a.credits_updated_at ? `更新 ${new Date(a.credits_updated_at * 1000).toLocaleTimeString('zh-CN')}` : '未查询';
     return `<tr>
       <td class="name-cell"><div class="account-identity"><span class="account-avatar">${escapeHTML(a.name.slice(0, 1).toUpperCase())}</span><div title="${escapeHTML(devTitle)}">${escapeHTML(a.name)}<span class="secondary mono">${escapeHTML(parts.join(' · ') || '直连')}</span></div></div></td>
       <td><span class="status ${escapeHTML(status)}" title="${escapeHTML(a.last_error)}">${status === 'ready' ? '<i class="status-dot green"></i>' : ''}${escapeHTML(labels[status] || status)}</span><span class="secondary mono">${escapeHTML(keyHint)}</span></td>
       <td class="mono">${escapeHTML(fmtCredits(a.credits))}<span class="secondary">${escapeHTML(creditsSub)}</span></td>
-      <td class="mono" title="${escapeHTML(a.last_checkin_msg || '')}">${escapeHTML(checkinMain)}<span class="secondary">${escapeHTML(checkinSub)}</span></td>
+      <td class="mono" title="${escapeHTML((a.last_checkin_msg || '') + (agentChatTitle ? '\n' + agentChatTitle : ''))}">${escapeHTML(checkinMain)}<span class="secondary">${escapeHTML(checkinSub)}${agentChatLabel ? ' · ' + escapeHTML(agentChatLabel) : ''}</span></td>
       <td class="mono">${a.inflight || 0} / ${a.max_concurrency}<span class="secondary">${a.successes} 成功 / ${a.failures} 失败 · 权重 ${a.weight}</span></td>
       <td><div class="account-actions">
         <button data-action="login" data-id="${a.id}">${a.oauth_authorized ? '重连 OAuth' : 'OAuth 登录'}</button>
         <button data-action="checkin" data-id="${a.id}" ${a.oauth_authorized ? '' : 'disabled'}>签到</button>
+        <button data-action="agent-chat" data-id="${a.id}" ${a.oauth_authorized ? '' : 'disabled'} title="${escapeHTML(agentChatTitle)}">${agentChatDone ? '已首聊' : 'Agent首聊'}</button>
         <button data-action="refresh-balance" data-id="${a.id}" ${a.oauth_authorized ? '' : 'disabled'}>查积分</button>
         <button data-action="edit-apikey" data-id="${a.id}">填 Key</button>
         <button data-action="test" data-id="${a.id}" ${a.has_api_key ? '' : 'disabled'}>测试</button>
@@ -202,9 +213,13 @@ async function refresh() {
     state.accounts = result.accounts;
     state.keys = result.keys || [];
     state.autoCheckinEnabled = Boolean(result.auto_checkin_enabled);
+    state.autoAgentChatEnabled = result.auto_agent_chat_enabled !== false;
+    state.agentChatModel = result.agent_chat_model || 'llama-3.1-8b';
     state.proxyPool = result.proxy_pool || { count: 0, bound_count: 0, free_count: 0, exclusive: true };
     const ready = result.accounts.filter((a) => a.enabled && a.has_api_key && a.state === 'ready').length;
     const oauthCount = result.accounts.filter((a) => a.oauth_authorized).length;
+    const agentChatDoneCount = result.accounts.filter((a) => a.oauth_authorized && a.agent_chat_done).length;
+    const pendingAgentChat = result.accounts.filter((a) => a.enabled && a.oauth_authorized && !a.agent_chat_done).length;
     const checkedToday = result.accounts.filter((a) => a.checked_in_today).length;
     const totalCredits = result.accounts.reduce((acc, a) => acc + (Number.isFinite(Number(a.credits)) && a.credits != null ? Number(a.credits) : 0), 0);
 
@@ -213,12 +228,14 @@ async function refresh() {
     text('#stat-credits', fmtCredits(totalCredits));
     text('#stat-checked', checkedToday);
     text('#toggle-auto-checkin', `自动签到: ${state.autoCheckinEnabled ? '开启' : '关闭'}`);
+    text('#toggle-auto-agent-chat', `自动首聊: ${state.autoAgentChatEnabled ? '开启' : '关闭'}`);
+    text('#agent-chat-all', pendingAgentChat > 0 ? `补发 Agent 首聊 (${pendingAgentChat})` : '补发 Agent 首聊');
     $('#checkin-badge').innerHTML = `<span></span> 每日自动签到${state.autoCheckinEnabled ? '已开启' : '已关闭'}`;
     text('#stat-default-model', `默认 ${result.default_model || 'gemini-3.8-flash'}`);
     text('#nav-count', result.accounts.length);
     text('#pool-count', result.accounts.length + ' 个账号');
     text('#route-ready', ready + ' 个可用账号');
-    text('#stat-account-note', result.accounts.length ? `${ready} 个 API 可用 · ${oauthCount} 个已 OAuth 授权` : '尚未添加账号');
+    text('#stat-account-note', result.accounts.length ? `${ready} 个 API 可用 · ${oauthCount} 个已 OAuth · 首聊 ${agentChatDoneCount}/${oauthCount}` : '尚未添加账号');
     text('#stat-requests', result.stats.total.toLocaleString());
     text('#stat-success-note', result.stats.total ? `${result.stats.success} 条成功 / ${result.stats.total} 条尝试` : '等待第一条请求');
     text('#stat-latency', result.stats.success ? (result.stats.avg_ms / 1000).toFixed(2) : '—');
@@ -358,6 +375,23 @@ async function accountAction(action, id, button) {
             ? `签到成功 +${earned} 积分，当前 ${fmtCredits(r.credits)}`
             : `${r.message || '今日已签（余额未增加）'}，当前 ${fmtCredits(r.credits)}`
       );
+    } else if (action === 'agent-chat') {
+      let force = false;
+      if (account.agent_chat_done) {
+        if (!confirm(`「${account.name}」已完成过 God Agent 首聊 (${account.agent_chat_model || state.agentChatModel})，确认强制再发一次吗？（约消耗 10 积分）`)) return;
+        force = true;
+      }
+      toast(`正在以 God Agent 客户端为「${account.name}」调用 ${state.agentChatModel}…`);
+      const res = await api(`/api/accounts/${id}/agent-chat`, {
+        method: 'POST',
+        body: JSON.stringify({ force }),
+      });
+      if (res.skipped) {
+        toast(`「${account.name}」已完成过 God Agent 首聊，已跳过`);
+      } else {
+        const r = res.result || {};
+        toast(`God Agent 首聊完成 (${r.model || state.agentChatModel}) · ${((r.duration_ms || 0) / 1000).toFixed(2)}s · 余额 ${fmtCredits(res.account?.credits)}`);
+      }
     } else if (action === 'refresh-balance') {
       toast(`正在查询「${account.name}」积分余额…`);
       const res = await api(`/api/accounts/${id}/refresh`, { method: 'POST' });
@@ -495,6 +529,18 @@ $('#checkin-all').addEventListener('click', async () => {
   } catch (err) { toast(err.message); }
   finally { btn.disabled = false; }
 });
+$('#agent-chat-all').addEventListener('click', async () => {
+  const btn = $('#agent-chat-all');
+  btn.disabled = true;
+  try {
+    toast(`正在为已授权未首聊账号补发 God Agent 对话 (${state.agentChatModel})…`);
+    const res = await api('/api/accounts/agent-chat', { method: 'POST', body: JSON.stringify({ force: false }) });
+    await refresh();
+    const errHint = res.errors?.length ? ` · 失败 ${res.errors.length}（${res.errors[0].name}: ${res.errors[0].error}）` : '';
+    toast(`Agent 首聊补发完成：成功 ${res.completed} · 已完成跳过 ${res.skipped}${errHint}`);
+  } catch (err) { toast(err.message); }
+  finally { btn.disabled = false; }
+});
 $('#refresh-balances').addEventListener('click', async () => {
   const btn = $('#refresh-balances');
   btn.disabled = true;
@@ -512,6 +558,14 @@ $('#toggle-auto-checkin').addEventListener('click', async () => {
     const next = !state.autoCheckinEnabled;
     await api('/api/config', { method: 'PATCH', body: JSON.stringify({ auto_checkin_enabled: next }) });
     toast(next ? '已开启每日自动签到' : '已关闭每日自动签到');
+    await refresh();
+  } catch (err) { toast(err.message); }
+});
+$('#toggle-auto-agent-chat').addEventListener('click', async () => {
+  try {
+    const next = !state.autoAgentChatEnabled;
+    await api('/api/config', { method: 'PATCH', body: JSON.stringify({ auto_agent_chat_enabled: next }) });
+    toast(next ? `已开启自动 God Agent 首聊 (${state.agentChatModel})` : '已关闭自动 God Agent 首聊');
     await refresh();
   } catch (err) { toast(err.message); }
 });

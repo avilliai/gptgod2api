@@ -5,6 +5,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 DEFAULT_MODEL_ID = "gemini-3.8-flash"
+AGENT_WARMUP_MODEL_ID = "llama-3.1-8b"
 DAILY_CHECKIN_EXPECTED_CREDITS = 5000
 
 
@@ -34,9 +35,18 @@ class ConfigPatch(BaseModel):
     model_config = ConfigDict(extra="forbid")
     default_model: str | None = Field(default=None, min_length=1, max_length=120)
     auto_checkin_enabled: bool | None = None
+    auto_agent_chat_enabled: bool | None = None
+    agent_chat_model: str | None = Field(default=None, min_length=1, max_length=120)
     checkin_hour_cst: int | None = Field(default=None, ge=0, le=23)
     balance_refresh_minutes: int | None = Field(default=None, ge=0, le=1440)
     tool_calling_mode: Literal["prompt", "native", "auto"] | None = None
+
+
+class AgentChatRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    model: str | None = Field(default=None, min_length=1, max_length=120)
+    prompt: str = Field(default="hi", min_length=1, max_length=2000)
+    force: bool = False
 
 
 class ExportedAccountItem(BaseModel):
@@ -57,6 +67,10 @@ class ExportedAccountItem(BaseModel):
     credits: float | None = None
     last_checkin_date: str = ""
     last_checkin_credits: int = 0
+    agent_chat_done: bool = False
+    agent_chat_at: float = 0.0
+    agent_chat_model: str = ""
+    agent_chat_msg: str = ""
 
 
 class AccountBundleImport(BaseModel):
@@ -122,6 +136,7 @@ class AutoOAuthRequest(BaseModel):
     force_create_apikey: bool = False
     api_key_title: str = Field(default="gptgodpool", min_length=1, max_length=80)
     auto_checkin: bool = False
+    auto_agent_chat: bool = True
 
 
 class AutoOnboardRequest(BaseModel):
@@ -136,6 +151,7 @@ class AutoOnboardRequest(BaseModel):
     force_create_apikey: bool = False
     api_key_title: str = Field(default="gptgodpool", min_length=1, max_length=80)
     auto_checkin: bool = False
+    auto_agent_chat: bool = True
 
 
 class BatchAutoOnboardRequest(BaseModel):

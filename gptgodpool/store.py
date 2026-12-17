@@ -22,7 +22,7 @@ from .device import (
     is_valid_device_id,
     normalize_device_id,
 )
-from .models import DEFAULT_MODEL_ID, AccountCreate, ExportedAccountItem
+from .models import AGENT_WARMUP_MODEL_ID, DEFAULT_MODEL_ID, AccountCreate, ExportedAccountItem
 
 CST = timezone(timedelta(hours=8))
 
@@ -111,7 +111,11 @@ class Store:
                 last_checkin_credits INTEGER NOT NULL DEFAULT 0,
                 last_checkin_at REAL NOT NULL DEFAULT 0,
                 last_checkin_msg TEXT NOT NULL DEFAULT '',
-                password_enc BLOB
+                password_enc BLOB,
+                agent_chat_done INTEGER NOT NULL DEFAULT 0,
+                agent_chat_at REAL NOT NULL DEFAULT 0,
+                agent_chat_model TEXT NOT NULL DEFAULT '',
+                agent_chat_msg TEXT NOT NULL DEFAULT ''
             );
             CREATE TABLE IF NOT EXISTS api_keys (
                 id TEXT PRIMARY KEY,
@@ -150,6 +154,14 @@ class Store:
         cols = {row["name"] for row in self.db.execute("PRAGMA table_info(accounts)").fetchall()}
         if "password_enc" not in cols:
             self.db.execute("ALTER TABLE accounts ADD COLUMN password_enc BLOB")
+        if "agent_chat_done" not in cols:
+            self.db.execute("ALTER TABLE accounts ADD COLUMN agent_chat_done INTEGER NOT NULL DEFAULT 0")
+        if "agent_chat_at" not in cols:
+            self.db.execute("ALTER TABLE accounts ADD COLUMN agent_chat_at REAL NOT NULL DEFAULT 0")
+        if "agent_chat_model" not in cols:
+            self.db.execute("ALTER TABLE accounts ADD COLUMN agent_chat_model TEXT NOT NULL DEFAULT ''")
+        if "agent_chat_msg" not in cols:
+            self.db.execute("ALTER TABLE accounts ADD COLUMN agent_chat_msg TEXT NOT NULL DEFAULT ''")
 
     def _key_file(self, name: str, factory) -> str:
         path = self.directory / name
@@ -209,6 +221,7 @@ class Store:
         result["proxy_bound"] = bool(result.get("proxy"))
         result["enabled"] = bool(result["enabled"])
         result["auto_checkin"] = bool(result["auto_checkin"])
+        result["agent_chat_done"] = bool(result.get("agent_chat_done"))
         result["checked_in_today"] = result.get("last_checkin_date") == today_cst_date()
         if result["state"] == "cooldown" and result["cooldown_until"] <= time.time():
             result["state"] = "ready" if has_api_key else "oauth_only"
@@ -311,6 +324,10 @@ class Store:
             "last_checkin_credits",
             "last_checkin_at",
             "last_checkin_msg",
+            "agent_chat_done",
+            "agent_chat_at",
+            "agent_chat_model",
+            "agent_chat_msg",
         }
         clean: dict[str, Any] = {}
         if "api_key" in values and values["api_key"] is not None:
@@ -396,6 +413,10 @@ class Store:
                         "credits": acc["credits"],
                         "last_checkin_date": acc["last_checkin_date"],
                         "last_checkin_credits": acc["last_checkin_credits"],
+                        "agent_chat_done": acc["agent_chat_done"],
+                        "agent_chat_at": acc["agent_chat_at"],
+                        "agent_chat_model": acc["agent_chat_model"],
+                        "agent_chat_msg": acc["agent_chat_msg"],
                     }
                 )
         return exported
@@ -424,9 +445,10 @@ class Store:
                         id, name, uid, email, api_key_enc, api_key_preview, refresh_token_enc,
                         oauth_authorized, proxy, enabled, auto_checkin, weight, max_concurrency,
                         state, created_at, device_id, device_hash, device_name, credits,
-                        last_checkin_date, last_checkin_credits
+                        last_checkin_date, last_checkin_credits,
+                        agent_chat_done, agent_chat_at, agent_chat_model, agent_chat_msg
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         account_id,
@@ -450,6 +472,10 @@ class Store:
                         item.credits,
                         item.last_checkin_date.strip(),
                         item.last_checkin_credits,
+                        1 if item.agent_chat_done else 0,
+                        float(item.agent_chat_at or 0.0),
+                        item.agent_chat_model.strip(),
+                        item.agent_chat_msg.strip(),
                     ),
                 )
                 imported_ids.append(account_id)
@@ -646,6 +672,11 @@ class Store:
         env_default = os.getenv("GPTGODPOOL_DEFAULT_MODEL", "").strip()
         saved = self.get_setting("default_model", "").strip()
         return saved or env_default or DEFAULT_MODEL_ID
+
+    def agent_chat_model(self) -> str:
+        env_model = os.getenv("GPTGODPOOL_AGENT_CHAT_MODEL", "").strip()
+        saved = self.get_setting("agent_chat_model", "").strip()
+        return saved or env_model or AGENT_WARMUP_MODEL_ID
 
     def get_setting(self, key: str, default: str = "") -> str:
         with self.lock:

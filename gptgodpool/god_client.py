@@ -14,7 +14,7 @@ from urllib.parse import quote
 
 import httpx
 
-from .models import DAILY_CHECKIN_EXPECTED_CREDITS
+from .models import AGENT_WARMUP_MODEL_ID, DAILY_CHECKIN_EXPECTED_CREDITS
 
 GPTGOD_API_BASE = os.getenv("GPTGOD_API_BASE", "https://gptgod.online/api").rstrip("/")
 GPTGOD_SITE_ORIGIN = os.getenv("GPTGOD_SITE_ORIGIN", "https://gptgod.online").rstrip("/")
@@ -108,8 +108,7 @@ class GodAccountClient:
         self._auth_lock = asyncio.Lock()
         self._has_session = False
         self._client: httpx.AsyncClient | None = None
-        self._device_token: str = ""
-        self._device_token_expires_at: float = 0.0
+        self._device_tokens: dict[str, tuple[str, float]] = {}
         self._poll_task: asyncio.Task | None = None
         self.auth_state: dict[str, Any] = {
             "phase": "idle",
@@ -492,15 +491,23 @@ class GodAccountClient:
             "raw": user,
         }
 
-    async def issue_device_token(self, refresh_token: str = "", *, force: bool = False) -> tuple[str, str]:
+    async def issue_device_token(
+        self,
+        refresh_token: str = "",
+        *,
+        group_code: str = "",
+        force: bool = False,
+    ) -> tuple[str, str]:
         """Issue or reuse per-device runtime token via POST /user/device/token."""
         rotated_rt = refresh_token
-        if not force and self._device_token and time.monotonic() < self._device_token_expires_at:
-            return self._device_token, rotated_rt
+        clean_group = group_code.strip()
+        cached = self._device_tokens.get(clean_group)
+        if not force and cached and cached[0] and time.monotonic() < cached[1]:
+            return cached[0], rotated_rt
         rotated_rt = await self._ensure_authenticated(rotated_rt)
         payload = {
             "device_id": self.device_id or "unknown-device",
-            "group_code": "",
+            "group_code": clean_group,
             "platform": "windows",
         }
         try:
@@ -514,9 +521,155 @@ class GodAccountClient:
         token = str((data or {}).get("token") or "").strip() if isinstance(data, dict) else ""
         expires_in = float((data or {}).get("expires_in") or 3600) if isinstance(data, dict) else 3600.0
         if token:
-            self._device_token = token
-            self._device_token_expires_at = time.monotonic() + max(60.0, expires_in - 300.0)
+            self._device_tokens[clean_group] = (token, time.monotonic() + max(60.0, expires_in - 300.0))
         return token, rotated_rt
+
+    async def agent_chat_once(
+        self,
+        refresh_token: str,
+        *,
+        model: str = AGENT_WARMUP_MODEL_ID,
+        prompt: str = "hi",
+        group_code: str = "default",
+        max_tokens: int = 16,
+    ) -> dict[str, Any]:
+        """Send one minimal God Agent client chat completion using the account's device_token.
+
+        Mirrors God Agent desktop client (deviceToken-u-tSzh_r.js):
+        1. POST /user/device/token with device_id + group_code="default" + platform="windows"
+        2. POST https://api.gptgod.online/v1/chat/completions with Authorization: Bearer <device_token>
+           and X-Include-Credits: 1
+        """
+        clean_model = model.strip() or AGENT_WARMUP_MODEL_ID
+        clean_prompt = prompt.strip() or "hi"
+        clean_group = group_code.strip() or "default"
+
+        rotated_rt = await self._ensure_authenticated(refresh_token)
+        device_token, rotated_rt = await self.issue_device_token(rotated_rt, group_code=clean_group)
+        if not device_token:
+            raise GodApiError("未能获取 God Agent 设备令牌 (device_token)", http_status=502)
+
+        cli = self._ensure_client()
+        url = f"{GPTGOD_OPENAI_BASE}/chat/completions"
+        payload = {
+            "model": clean_model,
+            "messages": [{"role": "user", "content": clean_prompt}],
+            "max_tokens": max(1, min(int(max_tokens), 256)),
+            "stream": False,
+        }
+
+        async def _post(tok: str) -> httpx.Response:
+            headers = {
+                "Authorization": f"Bearer {tok}",
+                "X-Include-Credits": "1",
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+            }
+            try:
+                return await cli.post(url, json=payload, headers=headers, timeout=60.0)
+            except httpx.HTTPError as exc:
+                raise GodApiError(f"God Agent 对话连接失败: {_fmt_http_error(exc)}", http_status=502) from exc
+
+        started = time.monotonic()
+        resp = await _post(device_token)
+        if resp.status_code == 401:
+            device_token, rotated_rt = await self.issue_device_token(
+                rotated_rt, group_code=clean_group, force=True
+            )
+            if not device_token:
+                raise GodApiError("刷新 God Agent 设备令牌失败", http_status=401)
+            resp = await _post(device_token)
+        duration_ms = round((time.monotonic() - started) * 1000)
+
+        raw_text = resp.text or ""
+        if resp.status_code != 200:
+            detail = ""
+            with contextlib.suppress(ValueError):
+                parsed_err = resp.json()
+                if isinstance(parsed_err, dict):
+                    err_obj = parsed_err.get("error")
+                    if isinstance(err_obj, dict):
+                        detail = str(err_obj.get("message") or err_obj.get("code") or "")
+                    elif isinstance(err_obj, str):
+                        detail = err_obj
+                    if not detail and isinstance(parsed_err.get("msg"), str):
+                        detail = parsed_err["msg"]
+            detail = (detail or raw_text.strip()[:200] or f"HTTP {resp.status_code}").strip()
+            raise GodApiError(f"God Agent 对话失败 ({resp.status_code}): {detail}", http_status=resp.status_code)
+
+        reply_text = ""
+        ctype = resp.headers.get("content-type", "").lower()
+        stripped = raw_text.lstrip()
+        if "text/event-stream" in ctype or stripped.startswith("data:"):
+            chunks: list[str] = []
+            for line in raw_text.splitlines():
+                if not line.startswith("data:"):
+                    continue
+                data_str = line[5:].strip()
+                if not data_str or data_str == "[DONE]":
+                    continue
+                try:
+                    ev = json.loads(data_str)
+                except ValueError:
+                    continue
+                if isinstance(ev, dict):
+                    if ev.get("error"):
+                        err = ev["error"]
+                        emsg = err.get("message") if isinstance(err, dict) else str(err)
+                        raise GodApiError(f"God Agent 对话错误: {emsg or 'upstream error'}", http_status=502)
+                    choices = ev.get("choices")
+                    if isinstance(choices, list) and choices:
+                        delta = choices[0].get("delta") if isinstance(choices[0], dict) else None
+                        if isinstance(delta, dict) and isinstance(delta.get("content"), str):
+                            chunks.append(delta["content"])
+            reply_text = "".join(chunks).strip()
+        else:
+            try:
+                parsed = resp.json()
+            except ValueError as exc:
+                raise GodApiError(
+                    f"God Agent 对话返回了非 JSON 响应: {raw_text.strip()[:160]}",
+                    http_status=502,
+                ) from exc
+            if isinstance(parsed, dict):
+                if parsed.get("error"):
+                    err = parsed["error"]
+                    emsg = err.get("message") if isinstance(err, dict) else str(err)
+                    raise GodApiError(f"God Agent 对话错误: {emsg or 'upstream error'}", http_status=502)
+                if "code" in parsed and parsed.get("code") not in (0, None, 200):
+                    raise GodApiError(
+                        f"God Agent 对话失败: {parsed.get('msg') or parsed.get('message') or parsed.get('code')}",
+                        code=int(parsed["code"]) if isinstance(parsed["code"], int) else -1,
+                        http_status=502,
+                    )
+                choices = parsed.get("choices")
+                if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+                    msg_obj = choices[0].get("message")
+                    if isinstance(msg_obj, dict) and isinstance(msg_obj.get("content"), str):
+                        reply_text = msg_obj["content"].strip()
+                    elif isinstance(choices[0].get("text"), str):
+                        reply_text = choices[0]["text"].strip()
+
+        latest_credits: float | None = None
+        uid = ""
+        email = ""
+        with contextlib.suppress(GodApiError):
+            info = await self.fetch_account_info(rotated_rt)
+            latest_credits = info.get("credits")
+            uid = info.get("uid") or ""
+            email = info.get("email") or ""
+            rotated_rt = info.get("rotated_refresh_token") or rotated_rt
+
+        return {
+            "model": clean_model,
+            "reply": reply_text[:200],
+            "duration_ms": duration_ms,
+            "credits": latest_credits,
+            "uid": uid,
+            "email": email,
+            "rotated_refresh_token": rotated_rt,
+            "message": f"已完成 God Agent 首聊 ({clean_model})",
+        }
 
     async def risk_native_session(self, device_token: str = "") -> dict[str, Any]:
         """Fetch per-session risk parameters (sid/field/key/perm) from GET /user/risk/native-session."""
@@ -788,6 +941,7 @@ class GodAccountClient:
     async def close(self) -> None:
         await self.cancel_qr_login()
         self._has_session = False
+        self._device_tokens.clear()
         if self._client and not self._client.is_closed:
             await self._client.aclose()
         self._client = None

@@ -32,6 +32,7 @@ from .models import (
     AccountBundleImport,
     AccountCreate,
     AccountPatch,
+    AgentChatRequest,
     ApiKeyCreate,
     ApiKeyPatch,
     AutoOAuthRequest,
@@ -94,6 +95,7 @@ def create_app(
         app.state.secrets_ledger = secrets_ledger
         app.state.proxy_pool = ProxyPool(store)
         app.state.balance_sync_tasks = {}
+        app.state.agent_chat_locks = {}
         app.state.browser_session_factory = browser_session_factory or BrowserRegisterSession
         app.state.browser_assist_state = {
             "phase": "idle",
@@ -135,6 +137,7 @@ def create_app(
             browser_session_factory=app.state.browser_session_factory,
         )
         app.state.auto_checkin_enabled = store.get_bool_setting("auto_checkin_enabled", True)
+        app.state.auto_agent_chat_enabled = store.get_bool_setting("auto_agent_chat_enabled", True)
         app.state.checkin_hour_cst = store.get_int_setting("checkin_hour_cst", 0)
         app.state.balance_refresh_minutes = store.get_int_setting("balance_refresh_minutes", 60)
         app.state.tool_calling_mode = store.get_setting("tool_calling_mode", "prompt") or "prompt"
@@ -146,10 +149,34 @@ def create_app(
 
         async def _scheduler_loop():
             last_balance_sync = 0.0
+            agent_chat_retry_after: dict[str, float] = {}
+            first_pass = True
             while True:
-                await asyncio.sleep(60.0)
+                await asyncio.sleep(10.0 if first_pass else 60.0)
+                first_pass = False
                 now_cst = datetime.now(CST)
                 today_str = now_cst.strftime("%Y-%m-%d")
+
+                # 0. One-time God Agent first chat backfill for already-authorized accounts
+                if app.state.auto_agent_chat_enabled:
+                    now_mono = time.monotonic()
+                    for acct in store.accounts():
+                        if (
+                            not acct["enabled"]
+                            or not acct["oauth_authorized"]
+                            or acct.get("agent_chat_done")
+                        ):
+                            continue
+                        if agent_chat_retry_after.get(acct["id"], 0.0) > now_mono:
+                            continue
+                        try:
+                            await _run_account_agent_chat(acct)
+                            agent_chat_retry_after.pop(acct["id"], None)
+                        except Exception as exc:
+                            agent_chat_retry_after[acct["id"]] = time.monotonic() + 900.0
+                            with contextlib.suppress(Exception):
+                                store.patch_account(acct["id"], {"agent_chat_msg": str(exc)[:200]})
+                        await asyncio.sleep(2.0)
 
                 # 1. Daily auto check-in for OAuth-authorized accounts
                 if app.state.auto_checkin_enabled and now_cst.hour >= app.state.checkin_hour_cst:
@@ -280,7 +307,13 @@ def create_app(
             proxy=account.get("proxy", ""),
         )
 
-    async def _on_oauth_complete(account_id: str, refresh_token: str, user_info: dict[str, Any]):
+    async def _on_oauth_complete(
+        account_id: str,
+        refresh_token: str,
+        user_info: dict[str, Any],
+        *,
+        run_agent_chat: bool = True,
+    ):
         existing = app.state.store.account(account_id)
         patch: dict[str, Any] = {
             "oauth_authorized": True,
@@ -297,7 +330,10 @@ def create_app(
             patch["state"] = "oauth_only"
         elif existing and existing["has_api_key"]:
             patch["state"] = "ready"
-        app.state.store.patch_account(account_id, patch)
+        updated = app.state.store.patch_account(account_id, patch)
+        if run_agent_chat and app.state.auto_agent_chat_enabled and updated and not updated.get("agent_chat_done"):
+            with contextlib.suppress(Exception):
+                await _run_account_agent_chat(updated)
 
     def _resolve_saved_password(account: dict[str, Any], email_override: str = "") -> str:
         db_pwd = app.state.store.account_password(account["id"])
@@ -410,6 +446,87 @@ def create_app(
         updated = app.state.store.patch_account(account["id"], patch) or get_account(account["id"])
         return {"account": updated, "result": result}
 
+    async def _run_account_agent_chat(
+        account: dict[str, Any],
+        *,
+        model: str | None = None,
+        prompt: str = "hi",
+        force: bool = False,
+    ) -> dict[str, Any]:
+        account_id = account["id"]
+        lock = app.state.agent_chat_locks.setdefault(account_id, asyncio.Lock())
+        async with lock:
+            latest = app.state.store.account(account_id)
+            if not latest:
+                raise GodApiError("账号不存在", code=-1, http_status=404)
+            if not force and latest.get("agent_chat_done"):
+                return {
+                    "account": latest,
+                    "skipped": True,
+                    "result": None,
+                    "message": "该账号已完成过 God Agent 首聊",
+                }
+            rt = app.state.store.account_refresh_token(account_id)
+            if not rt:
+                raise GodApiError("账号尚未完成 OAuth 登录，无法发起 God Agent 首聊", code=-4, http_status=401)
+            target_model = (model or "").strip() or app.state.store.agent_chat_model()
+            cli = await _get_god_client(latest)
+            req_id = "agentchat-" + uuid.uuid4().hex
+            started = time.monotonic()
+            try:
+                try:
+                    result = await cli.agent_chat_once(rt, model=target_model, prompt=prompt)
+                except GodApiError as exc:
+                    err_lower = str(exc).lower()
+                    if exc.code == -4 or exc.http_status == 401 or "refresh token" in err_lower:
+                        healed_rt = await _try_reauth_from_ledger(latest, cli)
+                        if healed_rt:
+                            result = await cli.agent_chat_once(healed_rt, model=target_model, prompt=prompt)
+                        else:
+                            raise
+                    else:
+                        raise
+            except GodApiError as exc:
+                dur = round((time.monotonic() - started) * 1000)
+                app.state.store.patch_account(account_id, {"agent_chat_msg": str(exc)[:200]})
+                app.state.store.log(
+                    req_id, account_id, target_model, exc.http_status or 502, dur, 0, str(exc)[:200]
+                )
+                raise
+
+            patch: dict[str, Any] = {
+                "oauth_authorized": True,
+                "agent_chat_done": True,
+                "agent_chat_at": time.time(),
+                "agent_chat_model": result["model"],
+                "agent_chat_msg": result.get("message") or f"已完成 God Agent 首聊 ({result['model']})",
+            }
+            if result.get("uid"):
+                patch["uid"] = result["uid"]
+            if result.get("email"):
+                patch["email"] = result["email"]
+            if result.get("credits") is not None:
+                patch["credits"] = result["credits"]
+                patch["credits_updated_at"] = time.time()
+            if result.get("rotated_refresh_token"):
+                patch["refresh_token"] = result["rotated_refresh_token"]
+            updated = app.state.store.patch_account(account_id, patch) or get_account(account_id)
+            app.state.store.log(
+                req_id,
+                account_id,
+                result["model"],
+                200,
+                int(result.get("duration_ms") or round((time.monotonic() - started) * 1000)),
+                len(result.get("reply") or ""),
+                "God Agent 首聊完成",
+            )
+            return {
+                "account": updated,
+                "skipped": False,
+                "result": result,
+                "message": patch["agent_chat_msg"],
+            }
+
     # --- Health & Overview ---
 
     @app.get("/healthz")
@@ -430,6 +547,8 @@ def create_app(
             "today_cst": today_cst_date(),
             "default_model": app.state.store.default_model(),
             "auto_checkin_enabled": app.state.auto_checkin_enabled,
+            "auto_agent_chat_enabled": app.state.auto_agent_chat_enabled,
+            "agent_chat_model": app.state.store.agent_chat_model(),
             "checkin_hour_cst": app.state.checkin_hour_cst,
             "balance_refresh_minutes": app.state.balance_refresh_minutes,
             "tool_calling_mode": app.state.tool_calling_mode,
@@ -451,6 +570,8 @@ def create_app(
             "version": __version__,
             "strategy": "weighted-least-connections",
             "auto_checkin_enabled": app.state.auto_checkin_enabled,
+            "auto_agent_chat_enabled": app.state.auto_agent_chat_enabled,
+            "agent_chat_model": app.state.store.agent_chat_model(),
             "checkin_hour_cst": app.state.checkin_hour_cst,
             "balance_refresh_minutes": app.state.balance_refresh_minutes,
             "tool_calling_mode": app.state.tool_calling_mode,
@@ -463,6 +584,11 @@ def create_app(
         if patch.auto_checkin_enabled is not None:
             app.state.auto_checkin_enabled = patch.auto_checkin_enabled
             app.state.store.set_setting("auto_checkin_enabled", "1" if patch.auto_checkin_enabled else "0")
+        if patch.auto_agent_chat_enabled is not None:
+            app.state.auto_agent_chat_enabled = patch.auto_agent_chat_enabled
+            app.state.store.set_setting("auto_agent_chat_enabled", "1" if patch.auto_agent_chat_enabled else "0")
+        if patch.agent_chat_model is not None:
+            app.state.store.set_setting("agent_chat_model", patch.agent_chat_model.strip())
         if patch.checkin_hour_cst is not None:
             app.state.checkin_hour_cst = patch.checkin_hour_cst
             app.state.store.set_setting("checkin_hour_cst", str(patch.checkin_hour_cst))
@@ -475,6 +601,8 @@ def create_app(
         return {
             "default_model": app.state.store.default_model(),
             "auto_checkin_enabled": app.state.auto_checkin_enabled,
+            "auto_agent_chat_enabled": app.state.auto_agent_chat_enabled,
+            "agent_chat_model": app.state.store.agent_chat_model(),
             "checkin_hour_cst": app.state.checkin_hour_cst,
             "balance_refresh_minutes": app.state.balance_refresh_minutes,
             "tool_calling_mode": app.state.tool_calling_mode,
@@ -513,6 +641,7 @@ def create_app(
         if app.state.pool.inflight[account_id]:
             raise HTTPException(409, "账号仍有运行中的请求")
         await app.state.god_clients.evict(account_id)
+        app.state.agent_chat_locks.pop(account_id, None)
         app.state.store.delete_account(account_id)
 
     @app.post("/api/accounts/{account_id}/login", dependencies=[Depends(admin)])
@@ -592,6 +721,61 @@ def create_app(
             except GodApiError as exc:
                 errors.append({"id": acct["id"], "name": acct["name"], "error": str(exc)})
         return {"checked": checked, "skipped": skipped, "errors": errors}
+
+    @app.post("/api/accounts/{account_id}/agent-chat", dependencies=[Depends(admin)])
+    async def agent_chat_account(
+        account_id: str,
+        body: AgentChatRequest | None = None,
+        force: bool = False,
+    ):
+        account = get_account(account_id)
+        eff_force = force or (body.force if body else False)
+        eff_model = body.model if body else None
+        eff_prompt = body.prompt if body else "hi"
+        try:
+            return await _run_account_agent_chat(
+                account, model=eff_model, prompt=eff_prompt, force=eff_force
+            )
+        except GodApiError as exc:
+            raise HTTPException(exc.http_status if 400 <= exc.http_status < 500 else 502, str(exc)) from exc
+
+    @app.post("/api/accounts/agent-chat", dependencies=[Depends(admin)])
+    async def agent_chat_all_accounts(
+        body: AgentChatRequest | None = None,
+        force: bool = False,
+    ):
+        eff_force = force or (body.force if body else False)
+        eff_model = body.model if body else None
+        eff_prompt = body.prompt if body else "hi"
+        completed = 0
+        skipped = 0
+        errors: list[dict[str, str]] = []
+        results: list[dict[str, Any]] = []
+        for acct in app.state.store.accounts():
+            if not acct["enabled"] or not acct["oauth_authorized"]:
+                continue
+            if not eff_force and acct.get("agent_chat_done"):
+                skipped += 1
+                continue
+            try:
+                res = await _run_account_agent_chat(
+                    acct, model=eff_model, prompt=eff_prompt, force=eff_force
+                )
+                if res.get("skipped"):
+                    skipped += 1
+                else:
+                    completed += 1
+                    results.append(
+                        {
+                            "id": acct["id"],
+                            "name": acct["name"],
+                            "model": (res.get("result") or {}).get("model") or app.state.store.agent_chat_model(),
+                            "credits": res["account"].get("credits"),
+                        }
+                    )
+            except GodApiError as exc:
+                errors.append({"id": acct["id"], "name": acct["name"], "error": str(exc)})
+        return {"completed": completed, "skipped": skipped, "errors": errors, "results": results}
 
     @app.post("/api/accounts/{account_id}/refresh", dependencies=[Depends(admin)])
     async def refresh_account(account_id: str):
@@ -690,6 +874,7 @@ def create_app(
         force_create_apikey: bool = False,
         api_key_title: str = "gptgodpool",
         auto_checkin: bool = False,
+        auto_agent_chat: bool = True,
     ) -> dict[str, Any]:
         account_id = account["id"]
         ensured = app.state.store.ensure_account_device(account_id) or account
@@ -698,7 +883,7 @@ def create_app(
         user_info = dict(oauth_res.get("user") or {})
         if not user_info.get("email"):
             user_info["email"] = email.strip()
-        await _on_oauth_complete(account_id, oauth_res["refresh_token"], user_info)
+        await _on_oauth_complete(account_id, oauth_res["refresh_token"], user_info, run_agent_chat=False)
         app.state.store.patch_account(account_id, {"password": password})
         app.state.secrets_ledger.get_or_create(email.strip(), password=password)
         updated = get_account(account_id)
@@ -722,11 +907,21 @@ def create_app(
             updated = ck["account"]
             checkin_res = ck["result"]
 
+        agent_chat_res: dict[str, Any] | None = None
+        if auto_agent_chat and app.state.auto_agent_chat_enabled and not updated.get("agent_chat_done"):
+            try:
+                ac = await _run_account_agent_chat(updated)
+                updated = ac["account"]
+                agent_chat_res = ac.get("result")
+            except GodApiError as exc:
+                agent_chat_res = {"ok": False, "error": str(exc)}
+
         return {
             "account": updated,
             "api_key_created": api_key_created,
             "key_item": created_key_item,
             "checkin": checkin_res,
+            "agent_chat": agent_chat_res,
         }
 
     @app.post("/api/accounts/{account_id}/auto-oauth", dependencies=[Depends(admin)])
@@ -747,6 +942,7 @@ def create_app(
                 force_create_apikey=body.force_create_apikey,
                 api_key_title=body.api_key_title,
                 auto_checkin=body.auto_checkin,
+                auto_agent_chat=body.auto_agent_chat,
             )
         except GodApiError as exc:
             raise HTTPException(exc.http_status if 400 <= exc.http_status < 500 else 502, str(exc)) from exc
@@ -784,6 +980,7 @@ def create_app(
                 force_create_apikey=body.force_create_apikey,
                 api_key_title=body.api_key_title,
                 auto_checkin=body.auto_checkin,
+                auto_agent_chat=body.auto_agent_chat,
             )
         except GodApiError as exc:
             if created_account:

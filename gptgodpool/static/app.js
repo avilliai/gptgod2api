@@ -117,6 +117,7 @@ function accountTable(accounts, summary = false) {
   }
   const labels = {
     ready: 'API 可用',
+    depleted: '积分不足',
     oauth_only: '仅 OAuth',
     unconfigured: '未配置',
     authorizing: '等待授权',
@@ -125,7 +126,10 @@ function accountTable(accounts, summary = false) {
     disabled: '已停用',
   };
   return `<div class="table-wrap"><table><thead><tr><th>账号 / 设备码</th><th>状态 / Key</th><th>积分余额</th><th>签到 / Agent 首聊</th><th>并发 / 成功</th><th>操作</th></tr></thead><tbody>${accounts.slice(0, summary ? 5 : 300).map((a) => {
-    const status = a.enabled ? a.state : 'disabled';
+    const depleted = Boolean(a.credits_depleted || (a.credits != null && Number(a.credits) <= 0));
+    const rawStatus = a.enabled ? a.state : 'disabled';
+    const status = (rawStatus === 'ready' && depleted) ? 'depleted' : rawStatus;
+    const statusCls = status === 'depleted' ? 'cooldown' : status;
     const parts = [];
     if (a.email) parts.push(a.email);
     else if (a.uid) parts.push('UID ' + a.uid);
@@ -156,7 +160,7 @@ function accountTable(accounts, summary = false) {
     const creditsSub = a.credits_updated_at ? `更新 ${new Date(a.credits_updated_at * 1000).toLocaleTimeString('zh-CN')}` : '未查询';
     return `<tr>
       <td class="name-cell"><div class="account-identity"><span class="account-avatar">${escapeHTML(a.name.slice(0, 1).toUpperCase())}</span><div title="${escapeHTML(devTitle)}">${escapeHTML(a.name)}<span class="secondary mono">${escapeHTML(parts.join(' · ') || '直连')}</span></div></div></td>
-      <td><span class="status ${escapeHTML(status)}" title="${escapeHTML(a.last_error)}">${status === 'ready' ? '<i class="status-dot green"></i>' : ''}${escapeHTML(labels[status] || status)}</span><span class="secondary mono">${escapeHTML(keyHint)}</span></td>
+      <td><span class="status ${escapeHTML(statusCls)}" title="${escapeHTML(a.last_error)}">${status === 'ready' ? '<i class="status-dot green"></i>' : ''}${escapeHTML(labels[status] || status)}</span><span class="secondary mono">${escapeHTML(keyHint)}</span></td>
       <td class="mono">${escapeHTML(fmtCredits(a.credits))}<span class="secondary">${escapeHTML(creditsSub)}</span></td>
       <td class="mono" title="${escapeHTML((a.last_checkin_msg || '') + (agentChatTitle ? '\n' + agentChatTitle : ''))}">${escapeHTML(checkinMain)}<span class="secondary">${escapeHTML(checkinSub)}${agentChatLabel ? ' · ' + escapeHTML(agentChatLabel) : ''}</span></td>
       <td class="mono">${a.inflight || 0} / ${a.max_concurrency}<span class="secondary">${a.successes} 成功 / ${a.failures} 失败 · 权重 ${a.weight}</span></td>
@@ -216,7 +220,7 @@ async function refresh() {
     state.autoAgentChatEnabled = result.auto_agent_chat_enabled !== false;
     state.agentChatModel = result.agent_chat_model || 'llama-3.1-8b';
     state.proxyPool = result.proxy_pool || { count: 0, bound_count: 0, free_count: 0, exclusive: true };
-    const ready = result.accounts.filter((a) => a.enabled && a.has_api_key && a.state === 'ready').length;
+    const ready = result.accounts.filter((a) => a.enabled && a.has_api_key && a.state === 'ready' && !a.credits_depleted && !(a.credits != null && Number(a.credits) <= 0)).length;
     const oauthCount = result.accounts.filter((a) => a.oauth_authorized).length;
     const agentChatDoneCount = result.accounts.filter((a) => a.oauth_authorized && a.agent_chat_done).length;
     const pendingAgentChat = result.accounts.filter((a) => a.enabled && a.oauth_authorized && !a.agent_chat_done).length;

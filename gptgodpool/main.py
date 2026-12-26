@@ -385,8 +385,23 @@ def create_app(
         if info.get("rotated_refresh_token"):
             patch["refresh_token"] = info["rotated_refresh_token"]
         if info.get("credits") is not None:
-            patch["credits"] = info["credits"]
+            new_credits = float(info["credits"])
+            patch["credits"] = new_credits
             patch["credits_updated_at"] = time.time()
+            prev_credits = account.get("credits")
+            last_err_low = str(account.get("last_error") or "").lower()
+            credit_related = (
+                (prev_credits is not None and float(prev_credits) <= 0)
+                or "积分" in last_err_low
+                or "insufficient" in last_err_low
+                or "quota" in last_err_low
+                or "balance" in last_err_low
+                or "402" in last_err_low
+            )
+            if new_credits > 0 and account.get("has_api_key") and account.get("state") == "cooldown" and credit_related:
+                patch["state"] = "ready"
+                patch["cooldown_until"] = 0
+                patch["last_error"] = ""
         if info.get("checked_in") and account.get("last_checkin_date") != today_cst_date():
             patch["last_checkin_date"] = today_cst_date()
         return app.state.store.patch_account(account["id"], patch) or get_account(account["id"])
@@ -439,8 +454,13 @@ def create_app(
             "last_checkin_credits": int(result.get("credits_earned", 0)),
         }
         if result.get("credits") is not None:
-            patch["credits"] = result["credits"]
+            new_credits = float(result["credits"])
+            patch["credits"] = new_credits
             patch["credits_updated_at"] = time.time()
+            if new_credits > 0 and account.get("has_api_key") and account.get("state") == "cooldown":
+                patch["state"] = "ready"
+                patch["cooldown_until"] = 0
+                patch["last_error"] = ""
         if result.get("rotated_refresh_token"):
             patch["refresh_token"] = result["rotated_refresh_token"]
         updated = app.state.store.patch_account(account["id"], patch) or get_account(account["id"])
@@ -568,7 +588,7 @@ def create_app(
             "default_model": app.state.store.default_model(),
             "models": app.state.store.catalog(),
             "version": __version__,
-            "strategy": "weighted-least-connections",
+            "strategy": "credits-first-weighted-least-connections",
             "auto_checkin_enabled": app.state.auto_checkin_enabled,
             "auto_agent_chat_enabled": app.state.auto_agent_chat_enabled,
             "agent_chat_model": app.state.store.agent_chat_model(),
@@ -1533,10 +1553,11 @@ def create_app(
         app.state.store.record_key_usage(key_id)
 
         # Prompt-injected Function Calling path (always enabled when tools are passed)
+        max_attempts = max(3, min(len(app.state.store.accounts()), 50))
         if tools:
             tried: set[str] = set()
             last_error: UpstreamError | None = None
-            for _ in range(3):
+            for _ in range(max_attempts):
                 try:
                     account = await app.state.pool.acquire(tried)
                 except PoolUnavailable:
@@ -1604,6 +1625,8 @@ def create_app(
                     await app.state.pool.release(
                         account["id"], status, retry_after, err_msg, insufficient_credits=insuff
                     )
+                    if (insuff or status == 402) and account.get("oauth_authorized"):
+                        _schedule_balance_refresh(account["id"], delay=0.2)
                     app.state.store.log(
                         uuid.uuid4().hex,
                         account["id"],
@@ -1633,7 +1656,7 @@ def create_app(
         account = None
         iterator = None
         first = ""
-        for _ in range(3):
+        for _ in range(max_attempts):
             try:
                 account = await app.state.pool.acquire(tried)
             except PoolUnavailable:
@@ -1660,6 +1683,8 @@ def create_app(
                     str(exc),
                     insufficient_credits=exc.insufficient_credits,
                 )
+                if (exc.insufficient_credits or exc.status == 402) and account.get("oauth_authorized"):
+                    _schedule_balance_refresh(account["id"], delay=0.2)
                 app.state.store.log(
                     uuid.uuid4().hex,
                     account["id"],

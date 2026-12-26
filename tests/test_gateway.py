@@ -721,3 +721,88 @@ def test_store_migrates_legacy_db_with_agent_chat_columns(tmp_path):
         assert updated["agent_chat_model"] == "llama-3.1-8b"
     finally:
         store.close()
+
+
+def test_pool_prioritizes_highest_credits_skips_depleted_and_recovers_after_checkin(gateway):
+    client, app, admin, key, mock = gateway
+    store = app.state.store
+
+    # Mirror real scenario: 4 depleted accounts with older last_used + 1 mid + 1 rich account with newer last_used
+    a_neg1 = client.post("/api/accounts", headers=admin, json={"name": "neg1", "api_key": "sk-neg-1"}).json()
+    a_neg2 = client.post("/api/accounts", headers=admin, json={"name": "neg2", "api_key": "sk-neg-2"}).json()
+    a_zero = client.post("/api/accounts", headers=admin, json={"name": "zero", "api_key": "sk-zero"}).json()
+    a_mid = client.post("/api/accounts", headers=admin, json={"name": "mid", "api_key": "sk-mid", "max_concurrency": 1}).json()
+    a_rich = client.post(
+        "/api/accounts", headers=admin, json={"name": "rich", "api_key": "sk-rich", "max_concurrency": 1}
+    ).json()
+
+    store.patch_account(a_neg1["id"], {"credits": -151.0, "last_used": 1.0})
+    store.patch_account(a_neg2["id"], {"credits": -152.0, "last_used": 2.0})
+    store.patch_account(a_zero["id"], {"credits": 0.0, "last_used": 3.0})
+    store.patch_account(a_mid["id"], {"credits": 500.0, "last_used": 50.0})
+    store.patch_account(a_rich["id"], {"credits": 12626.0, "last_used": 9999999999.0})
+
+    # Depleted flag exposed in overview
+    ov = client.get("/api/overview", headers=admin).json()
+    by_id = {a["id"]: a for a in ov["accounts"]}
+    assert by_id[a_neg1["id"]]["credits_depleted"] is True
+    assert by_id[a_zero["id"]]["credits_depleted"] is True
+    assert by_id[a_rich["id"]]["credits_depleted"] is False
+
+    # Chat request MUST go directly to the highest-credit account despite newer last_used
+    resp = client.post(
+        "/v1/chat/completions",
+        headers=key,
+        json={"model": "gemini-3.8-flash", "messages": [{"role": "user", "content": "hi"}]},
+    )
+    assert resp.status_code == 200
+    assert "sk-rich" in resp.json()["choices"][0]["message"]["content"]
+    assert [c[0] for c in mock.chat_calls] == [a_rich["id"]]
+
+    # Concurrency overflow falls back to mid (500), and NEVER picks depleted accounts (<= 0)
+    async def _check_order():
+        first = await app.state.pool.acquire(set())
+        second = await app.state.pool.acquire(set())
+        assert first["id"] == a_rich["id"]
+        assert second["id"] == a_mid["id"]
+        with pytest.raises(PoolUnavailable):
+            await app.state.pool.acquire(set())
+        await app.state.pool.release(first["id"], 200)
+        await app.state.pool.release(second["id"], 200)
+
+    asyncio.run(_check_order())
+
+    # Cooldown caused by 402 is immediately cleared once check-in restores credits > 0
+    store.patch_account(
+        a_neg1["id"],
+        {
+            "refresh_token": "RT_NEG1",
+            "state": "cooldown",
+            "cooldown_until": 9999999999.0,
+            "last_error": "剩余积分不足",
+        },
+    )
+    mock.credits[a_neg1["id"]] = -151.0
+    ck = client.post(f"/api/accounts/{a_neg1['id']}/checkin", headers=admin)
+    assert ck.status_code == 200
+    recovered = ck.json()["account"]
+    assert recovered["credits"] == 4849.0
+    assert recovered["credits_depleted"] is False
+    assert recovered["state"] == "ready"
+    assert recovered["cooldown_until"] == 0
+
+
+def test_failover_exceeds_three_bad_accounts_to_reach_healthy_account(gateway):
+    client, _app, admin, key, mock = gateway
+    for idx in range(1, 5):
+        client.post("/api/accounts", headers=admin, json={"name": f"bad{idx}", "api_key": f"sk-bad-{idx}"})
+        mock.fail_keys[f"sk-bad-{idx}"] = 402
+    client.post("/api/accounts", headers=admin, json={"name": "good5", "api_key": "sk-good-5"})
+
+    resp = client.post(
+        "/v1/chat/completions",
+        headers=key,
+        json={"model": "gemini-3.8-flash", "messages": [{"role": "user", "content": "hi"}]},
+    )
+    assert resp.status_code == 200
+    assert "sk-good-5" in resp.json()["choices"][0]["message"]["content"]

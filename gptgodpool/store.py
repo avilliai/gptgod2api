@@ -223,6 +223,8 @@ class Store:
         result["auto_checkin"] = bool(result["auto_checkin"])
         result["agent_chat_done"] = bool(result.get("agent_chat_done"))
         result["checked_in_today"] = result.get("last_checkin_date") == today_cst_date()
+        raw_credits = result.get("credits")
+        result["credits_depleted"] = raw_credits is not None and float(raw_credits) <= 0
         if result["state"] == "cooldown" and result["cooldown_until"] <= time.time():
             result["state"] = "ready" if has_api_key else "oauth_only"
         return result

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import time
 from collections import defaultdict
 
@@ -11,8 +12,28 @@ class PoolUnavailable(Exception):
     pass
 
 
+def _parse_finite_credits(account: dict) -> float | None:
+    raw = account.get("credits")
+    if raw is None:
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return val if math.isfinite(val) else None
+
+
+def _is_credits_depleted(account: dict) -> bool:
+    val = _parse_finite_credits(account)
+    if val is None:
+        # Unknown credits (e.g., API-key-only account without OAuth): do not block.
+        # Non-finite values are treated as depleted/invalid.
+        return account.get("credits") is not None
+    return val <= 0.0
+
+
 class Pool:
-    """Weighted least-connections load balancer across accounts with official API keys."""
+    """Credits-first weighted least-connections load balancer across accounts with official API keys."""
 
     def __init__(self, store: Store):
         self.store = store
@@ -31,16 +52,26 @@ class Pool:
                 and a["state"] in ("ready", "cooldown")
                 and a["cooldown_until"] <= now
                 and self.inflight[a["id"]] < a["max_concurrency"]
+                and not _is_credits_depleted(a)
             ]
             if not eligible:
-                raise PoolUnavailable("没有可用账号：请先为至少一个启用账号填写官方 API Key，或等待冷却结束")
-            eligible.sort(
-                key=lambda a: (
+                raise PoolUnavailable(
+                    "没有可用账号：请先为至少一个启用账号填写官方 API Key、确保积分余额大于 0，或等待冷却/并发释放"
+                )
+
+            def _sort_key(a: dict) -> tuple:
+                credits_val = _parse_finite_credits(a)
+                # Prefer accounts with known positive credits (highest balance first),
+                # then unknown-credit API-key-only accounts; break ties by weighted least-connections & LRU.
+                return (
+                    0 if credits_val is not None else 1,
+                    -(credits_val if credits_val is not None else 0.0),
                     (self.inflight[a["id"]] + 1) / max(1, a["weight"]),
                     a["last_used"],
                     a["created_at"],
                 )
-            )
+
+            eligible.sort(key=_sort_key)
             account = eligible[0]
             self.inflight[account["id"]] += 1
             self.store.patch_account(account["id"], {"last_used": now})

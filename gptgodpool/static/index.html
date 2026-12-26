@@ -50,7 +50,7 @@
             <article class="metric"><div class="metric-label">平均响应耗时 <span>↗</span></div><div class="metric-number"><span id="stat-latency">—</span><small>s</small></div><div class="metric-foot">成功请求的完整响应时间</div></article>
           </div>
           <div class="endpoint-strip"><div class="endpoint-icon">⌘</div><div class="endpoint-info"><span>你的统一 OpenAI API 入口</span><code id="endpoint-label"></code></div><span class="protocol-badge">OpenAI · Vision · Prompt Tools</span><button class="button compact" id="copy-endpoint">复制地址 <span>⧉</span></button></div>
-          <div class="section-heading"><div><h2>账号池预览 <span class="pill" id="pool-count">0 个账号</span></h2><p>独立设备码 (UUID v4 / SHA-256) · OAuth 每日 5000 积分签到 · 官方 API Key 加权最少连接负载均衡</p></div><button class="text-button" data-goto="accounts">管理全部账号 ↗</button></div>
+          <div class="section-heading"><div><h2>账号池预览 <span class="pill" id="pool-count">0 个账号</span></h2><p>独立设备码 (UUID v4 / SHA-256) · OAuth 每日 5000 积分签到 · 高积分优先调度（自动跳过零/负积分）</p></div><button class="text-button" data-goto="accounts">管理全部账号 ↗</button></div>
           <div id="overview-accounts"></div>
           <div class="bottom-grid">
             <article class="panel getting-started">
